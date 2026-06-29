@@ -1,0 +1,100 @@
+# One-command stack: Postgres + pgbouncer + migrate + seed + N workers.
+#
+#   docker compose up --build --scale worker=5
+#
+# `migrate` and `seed` run once and exit; workers wait for them via depends_on.
+# Kill a worker mid-run to exercise recovery:  docker compose kill --signal=KILL <id>
+# Verify after draining:  docker compose run --rm verify
+#
+# Workers connect through pgbouncer (transaction pooling) so the fleet's many in-flight
+# transactions multiplex onto a small, fixed set of real Postgres connections. This is safe
+# because the worker keeps NO session-scoped state: the rate limiter is a single-statement
+# UPDATE (a row lock, no advisory lock), claims/settles are single statements, and there are
+# no named prepared statements, SET, or LISTEN/NOTIFY -- all compatible with transaction
+# pooling. Migrate/seed/verify connect DIRECTLY to Postgres (one-shot, low concurrency, and
+# DDL is simplest direct).
+
+x-app-env: &app-env
+  DATABASE_URL: postgres://postgres:postgres@db:5432/sendworker      # direct to Postgres
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: sendworker
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d sendworker"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.23.1-p2
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: sendworker
+      LISTEN_PORT: "6432"             # conventional pgbouncer port
+      POOL_MODE: transaction          # the mode that multiplexes -> high fan-in
+      AUTH_TYPE: scram-sha-256
+      MAX_CLIENT_CONN: "2000"         # how many workers/conns can connect to pgbouncer
+      DEFAULT_POOL_SIZE: "30"         # real Postgres server connections per (db,user)
+      MIN_POOL_SIZE: "5"
+    ports:
+      - "6432:6432"                   # exposed for local benchmarking against the pooler
+    depends_on:
+      db:
+        condition: service_healthy
+
+  migrate:
+    build: .
+    command: ["npx", "tsx", "src/scripts/migrate.ts"]
+    environment: *app-env
+    depends_on:
+      db:
+        condition: service_healthy
+
+  seed:
+    build: .
+    command: ["npx", "tsx", "src/scripts/seed.ts"]
+    environment:
+      <<: *app-env
+      NUM_EMAILS: "10000"
+      NUM_CAMPAIGNS: "10"
+      NUM_MAILBOXES: "50"
+      HOURLY_LIMIT: "50"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    build: .
+    command: ["npx", "tsx", "src/index.ts"]
+    environment:
+      # Workers go through pgbouncer, NOT direct to Postgres.
+      DATABASE_URL: postgres://postgres:postgres@pgbouncer:6432/sendworker
+      # METRICS_PORT left at 0: many replicas can't share one host port.
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_started
+    restart: on-failure        # tolerate a brief pgbouncer-not-ready race at startup
+    stop_grace_period: 30s     # room for graceful drain on SIGTERM
+    deploy:
+      replicas: 5
+
+  # On-demand asserter:  docker compose run --rm verify
+  verify:
+    build: .
+    command: ["npx", "tsx", "src/scripts/verify.ts"]
+    environment: *app-env
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["tools"]
